@@ -22,4 +22,4 @@ if not defined PY (
   exit /b 1
 )
 
-start "NetDash" /min "%PY%" "%SCRIPT%" --open
+start "NetDash" /min "%PY%" "%SCRIPT%"
