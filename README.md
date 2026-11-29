@@ -1,5 +1,7 @@
 # NetDash
 
+Репозиторий: https://github.com/macikovich/netdash
+
 Локальный дашборд состояния сети: one-page веб-интерфейс, который показывает статус
 интернет-соединения, Zapret, Happ, Telegram и бота, Cloudflare, плюс набор сетевых
 инструментов (ping, traceroute, DNS, HTTP HEAD, TCP-порт) и несколько быстрых действий.
