@@ -5,14 +5,12 @@ import concurrent.futures
 import http.server
 import json
 import os
-import re
 import socket
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import webbrowser
 from collections import deque
 from datetime import datetime
@@ -26,10 +24,7 @@ DEFAULTS = {
     'port': 8899,
     'proxy': 'http://127.0.0.1:10809',
     'zapret_dir': '',
-    'bot_env': '',
-    'bot_log_dir': '',
-    'happ_log': r'C:\ProgramData\Happ\logs\happd.log',
-    'watchdog_log': '',
+    'happ_log': '',
 }
 
 
@@ -47,6 +42,23 @@ def load_config():
     return cfg
 
 
+def save_config(body):
+    keys = ('host', 'port', 'proxy', 'zapret_dir', 'happ_log')
+    cfg = {k: str(body.get(k, '') or '').strip() for k in keys}
+    try:
+        cfg['port'] = int(cfg['port'])
+    except Exception:
+        cfg['port'] = 8899
+    if not cfg['host']:
+        cfg['host'] = '127.0.0.1'
+    try:
+        with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        return {'ok': True, 'message': 'Сохранено. Перезапустите NetDash.cmd, чтобы применить.'}
+    except Exception as e:
+        return {'ok': False, 'message': 'Не удалось сохранить: ' + str(e)[:160]}
+
+
 CONFIG = load_config()
 HOST = str(CONFIG.get('host') or '127.0.0.1')
 try:
@@ -58,10 +70,7 @@ URL = 'http://%s:%d/' % (HOST, PORT)
 PROXY = str(CONFIG.get('proxy') or '')
 ZAPRET_DIR = str(CONFIG.get('zapret_dir') or '')
 ZAPRET_DB = os.path.join(ZAPRET_DIR, 'user', 'settings.sqlite3') if ZAPRET_DIR else ''
-BOT_ENV = str(CONFIG.get('bot_env') or '')
-BOT_LOG_DIR = str(CONFIG.get('bot_log_dir') or '')
 HAPP_LOG = str(CONFIG.get('happ_log') or '')
-WATCHDOG_LOG = str(CONFIG.get('watchdog_log') or '')
 ZAPRET_LOG_DIR = os.path.join(ZAPRET_DIR, 'user', 'logs') if ZAPRET_DIR else ''
 START_SLEEP = 3
 
@@ -76,10 +85,10 @@ SERVER = [None]
 
 TARGETS = [
     ('youtube', 'YouTube', 'https://www.youtube.com/', None, '2xx'),
-    ('discord', 'Discord сайт', 'https://discord.com/', None, '2xx'),
-    ('discord_media', 'Discord media', 'https://discord.media/', None, 'any'),
-    ('tg_direct', 'Telegram API (напрямую)', 'https://api.telegram.org/', None, 'expected_fail'),
-    ('tg_proxy', 'Telegram API (через прокси)', 'https://api.telegram.org/', PROXY, '2xx3xx'),
+    ('discord', 'Discord — сайт', 'https://discord.com/', None, '2xx'),
+    ('discord_media', 'Discord — медиа и звонки', 'https://discord.media/', None, 'any'),
+    ('tg_direct', 'Telegram — напрямую', 'https://api.telegram.org/', None, 'expected_fail'),
+    ('tg_proxy', 'Telegram — через прокси', 'https://api.telegram.org/', PROXY, '2xx3xx'),
 ]
 
 
@@ -169,44 +178,6 @@ def make_status(key, label, ok, state, value, latency=None, history_key=None, de
     }
 
 
-def read_bot_token():
-    try:
-        with open(BOT_ENV, encoding='utf-8', errors='replace') as f:
-            for line in f:
-                m = re.match(r'\s*TELEGRAM_BOT_TOKEN\s*=\s*(.+?)\s*$', line)
-                if m:
-                    return m.group(1).strip().strip('"\'')
-    except Exception:
-        pass
-    return None
-
-
-def bot_check():
-    token = read_bot_token()
-    if not token:
-        return make_status('bot', 'Telegram бот', False, 'info', 'не настроен')
-    url = 'https://api.telegram.org/bot%s/getWebhookInfo' % token
-    proxy_map = {'http': PROXY, 'https': PROXY} if PROXY else {}
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxy_map))
-    t0 = time.time()
-    try:
-        with opener.open(urllib.request.Request(url, headers={'User-Agent': 'NetDash'}), timeout=8) as r:
-            data = json.loads(r.read().decode('utf-8'))
-            ms = round((time.time() - t0) * 1000, 1)
-            ok = bool(data.get('ok'))
-            with HISTORY_LOCK:
-                h = HISTORY.setdefault('bot', deque(maxlen=60))
-                h.append(ms if ok else None)
-                hist = list(h)
-            return make_status('bot', 'Telegram бот', ok, 'ok' if ok else 'error',
-                               'ok=true' if ok else 'ok=false', ms, detail='getWebhookInfo')
-    except Exception as e:
-        with HISTORY_LOCK:
-            h = HISTORY.setdefault('bot', deque(maxlen=60))
-            h.append(None)
-        return make_status('bot', 'Telegram бот', False, 'error', 'недоступен', detail=str(e)[:150])
-
-
 def cloudflare_check():
     args = ['curl.exe', '-s', '--noproxy', '*', '--max-time', '8',
             'https://www.cloudflare.com/cdn-cgi/trace']
@@ -271,7 +242,6 @@ def build_snapshot():
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         targets = [t for t in TARGETS if not (t[0] == 'tg_proxy' and not PROXY)]
         futures = [ex.submit(target_check, t) for t in targets]
-        futures.append(ex.submit(bot_check))
         futures.append(ex.submit(cloudflare_check))
         for f in futures:
             try:
@@ -295,13 +265,13 @@ def build_snapshot():
 
     if zapret_cfg:
         checks += [
-            make_status('zapret_dpi', 'Zapret DPI', dpi, 'ok' if dpi else 'error',
+            make_status('zapret_dpi', 'Обход блокировок (DPI)', dpi, 'ok' if dpi else 'error',
                         'работает' if dpi else 'остановлен', history_key='zapret_dpi'),
-            make_status('zapret_gui', 'Zapret GUI', gui, 'ok' if gui else 'error',
+            make_status('zapret_gui', 'Панель Zapret', gui, 'ok' if gui else 'error',
                         'работает' if gui else 'не запущен'),
-            make_status('mtproxy', 'MTProxy Zapret :1353', mt, 'ok' if mt else 'error',
+            make_status('mtproxy', 'Локальный MTProxy :1353', mt, 'ok' if mt else 'error',
                         'слушает' if mt else 'не слушает'),
-            make_status('zapret_mode', 'Режим Zapret',
+            make_status('zapret_mode', 'Режим обхода',
                         db.get('strategy_launch_method') == 'zapret2_mode' and dpi,
                         'ok' if db.get('strategy_launch_method') == 'zapret2_mode' and dpi else 'warn',
                         '%s / %s' % (db.get('strategy_launch_method', '?'),
@@ -313,35 +283,35 @@ def build_snapshot():
                              if f.startswith('orchestra_') and f.endswith('.log')])
         except Exception:
             pass
-        checks.append(make_status('orchestra', 'Оркестратор / логи', orch_logs == 0,
+        checks.append(make_status('orchestra', 'Лишние логи', orch_logs == 0,
                                   'ok' if orch_logs == 0 else 'warn',
                                   'логов 0' if orch_logs == 0 else 'логов %d' % orch_logs))
     else:
         checks += [
-            make_status('zapret_dpi', 'Zapret DPI', False, 'info', 'не настроен', history_key='zapret_dpi'),
-            make_status('zapret_gui', 'Zapret GUI', False, 'info', 'не настроен'),
-            make_status('mtproxy', 'MTProxy Zapret :1353', False, 'info', 'не настроен'),
-            make_status('zapret_mode', 'Режим Zapret', False, 'info', 'не настроен'),
-            make_status('orchestra', 'Оркестратор / логи', False, 'info', 'не настроен'),
+            make_status('zapret_dpi', 'Обход блокировок (DPI)', False, 'info', 'не настроен', history_key='zapret_dpi'),
+            make_status('zapret_gui', 'Панель Zapret', False, 'info', 'не настроен'),
+            make_status('mtproxy', 'Локальный MTProxy :1353', False, 'info', 'не настроен'),
+            make_status('zapret_mode', 'Режим обхода', False, 'info', 'не настроен'),
+            make_status('orchestra', 'Лишние логи', False, 'info', 'не настроен'),
         ]
 
     if happ or xray:
         checks += [
-            make_status('happ_proxy', 'Happ локальный прокси', xray and p10809,
+            make_status('happ_proxy', 'Локальный прокси', xray and p10809,
                         'ok' if (xray and p10809) else 'error',
-                        '10809 готов' if (xray and p10809) else 'не готов'),
-            make_status('happ_tun', 'Happ TUN (должен быть выкл.)', not tun,
+                        'прокси готов' if (xray and p10809) else 'не готов'),
+            make_status('happ_tun', 'TUN-режим (должен быть выкл.)', not tun,
                         'ok' if not tun else 'warn',
                         'выключен' if not tun else 'ВКЛЮЧЁН — конфликт'),
         ]
     else:
         checks += [
-            make_status('happ_proxy', 'Happ локальный прокси', False, 'info', 'Happ не найден'),
-            make_status('happ_tun', 'Happ TUN (должен быть выкл.)', False, 'info', 'Happ не найден'),
+            make_status('happ_proxy', 'Локальный прокси', False, 'info', 'Прокси не найден'),
+            make_status('happ_tun', 'TUN-режим (должен быть выкл.)', False, 'info', 'Прокси не найден'),
         ]
 
     order = ['zapret_dpi', 'zapret_mode', 'zapret_gui', 'mtproxy', 'youtube', 'discord',
-             'discord_media', 'cloudflare', 'tg_direct', 'tg_proxy', 'bot',
+             'discord_media', 'cloudflare', 'tg_direct', 'tg_proxy',
              'happ_proxy', 'happ_tun', 'orchestra']
     bykey = {c['key']: c for c in checks}
     ordered = [bykey[k] for k in order if k in bykey] + [c for c in checks if c['key'] not in order]
@@ -378,7 +348,7 @@ def monitor_thread():
         time.sleep(0.2)
 
 
-def heartbeat_watchdog():
+def heartbeat_guard():
     while not SHUTDOWN.is_set():
         time.sleep(2)
         if CLIENT_SEEN[0] and time.time() - LAST_HEARTBEAT[0] > 12:
@@ -455,6 +425,7 @@ pre{background:#090e15;border:1px solid var(--line);border-radius:8px;padding:12
 <button class="tab" data-tab="tools">Инструменты</button>
 <button class="tab" data-tab="logs">Логи</button>
 <button class="tab" data-tab="actions">Действия</button>
+<button class="tab" data-tab="settings">Настройки</button>
 </div>
 
 <section class="panel active" id="overview"><div class="grid" id="cards"><div class="loading">загрузка данных…</div></div></section>
@@ -473,19 +444,38 @@ pre{background:#090e15;border:1px solid var(--line);border-radius:8px;padding:12
 </section>
 
 <section class="panel" id="logs">
-<div class="box"><div class="row"><div><label>Лог</label><select id="logName"><option value="bot">Telegram бот</option><option value="zapret">Zapret (последний)</option><option value="happ">Happ daemon</option><option value="watchdog">Watchdog бота</option></select></div><div style="flex:0"><label>&nbsp;</label><button id="btnLog">Обновить</button></div></div>
+<div class="box"><div class="row"><div><label>Лог</label><select id="logName"><option value="zapret">Zapret — последний</option><option value="happ">Happ — daemon</option></select></div><div style="flex:0"><label>&nbsp;</label><button id="btnLog">Обновить</button></div></div>
 <pre id="logOut" style="margin-top:12px">—</pre></div></section>
 
 <section class="panel" id="actions">
 <div class="box"><h2>Быстрые действия</h2><div class="actions">
-<div class="action"><b>Перезапустить бота</b><span>watchdog поднимет его за 3–8 сек</span><button data-action="restart_bot">Перезапустить</button></div>
-<div class="action"><b>Перезапустить Zapret GUI</b><span>остановить и поднять DPI заново</span><button data-action="restart_zapret">Перезапустить</button></div>
-<div class="action"><b>Аварийно выключить DPI</b><span>убить winws / winws2</span><button class="danger" data-action="stop_dpi">Стоп DPI</button></div>
-<div class="action"><b>Включить DPI</b><span>через перезапуск Zapret GUI</span><button data-action="start_dpi">Включить</button></div>
-<div class="action"><b>Переподключить Happ</b><span>только локальный прокси, без TUN</span><button data-action="happ_reconnect">Переподключить</button></div>
-<div class="action"><b>Открыть GUI Zapret</b><span>настройки пресетов и автозапуска</span><button class="ghost" data-action="open_zapret">Открыть</button></div>
-<div class="action"><b>Открыть GUI Happ</b><span>проверить сервер и транспорт</span><button class="ghost" data-action="open_happ">Открыть</button></div>
-</div><p class="hint">Действия локальные и обратимые. Доступны только при настроенных путях в config.json.</p></div>
+<div class="action"><b>Перезапустить обход блокировок</b><span>остановить и поднять DPI заново</span><button data-action="restart_zapret">Перезапустить</button></div>
+<div class="action"><b>Аварийно выключить DPI</b><span>если сайты стали открываться хуже</span><button class="danger" data-action="stop_dpi">Стоп DPI</button></div>
+<div class="action"><b>Включить DPI</b><span>через перезапуск панели Zapret</span><button data-action="start_dpi">Включить</button></div>
+<div class="action"><b>Переподключить прокси</b><span>только локальный прокси, без TUN</span><button data-action="happ_reconnect">Переподключить</button></div>
+<div class="action"><b>Открыть панель Zapret</b><span>пресеты и автозапуск</span><button class="ghost" data-action="open_zapret">Открыть</button></div>
+<div class="action"><b>Открыть панель Happ</b><span>проверить сервер и транспорт</span><button class="ghost" data-action="open_happ">Открыть</button></div>
+</div><p class="hint">Действия локальные и обратимые. Кнопки работают, только если путь к программе указан в настройках.</p></div>
+</section>
+
+<section class="panel" id="settings">
+<div class="box"><h2>Настройки</h2>
+<p class="hint">Всё можно менять здесь, без редактирования файлов. После сохранения перезапустите `NetDash.cmd`, чтобы изменения применились.</p>
+<label>Адрес (обычно не меняем)</label><input id="cfgHost" value="127.0.0.1">
+<label>Порт</label><input id="cfgPort" type="number" min="1" max="65535" value="8899">
+<label>Локальный HTTP-прокси</label><input id="cfgProxy" placeholder="http://127.0.0.1:10809">
+<label>Папка Zapret (если используете)</label><input id="cfgZapretDir" placeholder="E:\Programs\Zapret\Dev">
+<label>Лог Happ (необязательно)</label><input id="cfgHappLog" placeholder="C:\ProgramData\Happ\logs\happd.log">
+<div class="quick" style="margin-top:14px"><button id="btnSaveConfig">Сохранить</button><button class="ghost" id="btnLoadConfig">Перечитать файл</button></div>
+<pre id="configOut" style="margin-top:12px">—</pre>
+</div>
+<div class="box"><h2>Что к чему, простыми словами</h2>
+<p class="hint">• <b>Зелёная карточка</b> — сервис отвечает нормально.<br>
+• <b>Красная</b> — не отвечает или отвечает с ошибкой.<br>
+• <b>Жёлтая</b> — работает, но есть нюанс.<br>
+• <b>Синяя</b> — просто информация: «не настроено» или «ожидаемо заблокировано».</p>
+<p class="hint">Кнопки «Стоп DPI» и «Включить DPI» нужны, если после изменений сайты стали открываться хуже. Прокси нужен только для Telegram, если напрямую он не работает.</p>
+</div>
 </section>
 </main>
 <div id="toast"></div>
@@ -542,6 +532,29 @@ async function loadLog(){
   const j=await r.json();$('#logOut').textContent=j.output||j.error||'пусто';
 }
 $('#btnLog').onclick=loadLog;
+async function loadConfig(){
+  try{
+    const r=await fetch('/api/config');const j=await r.json();
+    $('#cfgHost').value=j.host||'127.0.0.1';
+    $('#cfgPort').value=j.port||8899;
+    $('#cfgProxy').value=j.proxy||'';
+    $('#cfgZapretDir').value=j.zapret_dir||'';
+    $('#cfgHappLog').value=j.happ_log||'';
+    $('#configOut').textContent='Текущие настройки загружены.';
+  }catch(e){$('#configOut').textContent='Ошибка чтения: '+e}
+}
+async function saveConfig(){
+  const body={host:$('#cfgHost').value.trim(),port:+$('#cfgPort').value||8899,
+    proxy:$('#cfgProxy').value.trim(),zapret_dir:$('#cfgZapretDir').value.trim(),
+    happ_log:$('#cfgHappLog').value.trim()};
+  try{
+    const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const j=await r.json();$('#configOut').textContent=j.message||'Сохранено';toast(j.message||'Настройки сохранены');
+  }catch(e){$('#configOut').textContent='Ошибка сохранения: '+e}
+}
+$('#btnLoadConfig').onclick=loadConfig;
+$('#btnSaveConfig').onclick=saveConfig;
+document.querySelector('[data-tab="settings"]').addEventListener('click',loadConfig,{once:true});
 document.querySelectorAll('[data-action]').forEach(b=>b.onclick=async()=>{
   const a=b.dataset.action;
   if(!confirm('Выполнить: '+b.parentElement.querySelector('b').textContent+'?'))return;
@@ -612,7 +625,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
         elif path == '/api/logs':
-            self.send_json({'output': read_log(self.path.split('name=', 1)[-1] if 'name=' in self.path else 'bot')})
+            self.send_json({'output': read_log(self.path.split('name=', 1)[-1] if 'name=' in self.path else 'zapret')})
+        elif path == '/api/config':
+            self.send_json(load_config())
         elif path == '/api/health':
             self.send_json({'ok': True, 'uptime': int(time.time() - START_TIME)})
         else:
@@ -627,6 +642,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == '/api/shutdown':
             self.send_json({'ok': True, 'message': 'stopping'})
             request_shutdown()
+        elif path == '/api/config':
+            self.send_json(save_config(self.body_json()))
         elif path.startswith('/api/tool/'):
             name = path.rsplit('/', 1)[-1]
             self.send_json(tool_run(name, self.body_json()))
@@ -638,25 +655,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def read_log(name):
-    if name == 'bot' and not BOT_LOG_DIR:
-        return 'путь к логам бота не настроен в config.json'
     if name == 'zapret' and not ZAPRET_LOG_DIR:
-        return 'путь к логам Zapret не настроен в config.json'
+        return 'путь к логам Zapret не настроен в настройках'
     if name == 'happ' and not HAPP_LOG:
-        return 'путь к логу Happ не настроен в config.json'
-    if name == 'watchdog' and not WATCHDOG_LOG:
-        return 'путь к логу watchdog не настроен в config.json'
+        return 'путь к логу Happ не настроен в настройках'
     paths = {
-        'bot': lambda: max([os.path.join(BOT_LOG_DIR, f) for f in os.listdir(BOT_LOG_DIR) if f.endswith('.log')],
-                           key=os.path.getmtime, default=None),
         'zapret': lambda: max([os.path.join(ZAPRET_LOG_DIR, f) for f in os.listdir(ZAPRET_LOG_DIR)
                                if (f.startswith('final_scheme') or f.startswith('zapret_tg_test')) and f.endswith('.log')],
                               key=os.path.getmtime, default=None),
         'happ': lambda: HAPP_LOG,
-        'watchdog': lambda: WATCHDOG_LOG,
     }
     try:
-        p = paths.get(name, paths['bot'])()
+        p = paths.get(name, paths['zapret'])()
         if not p or not os.path.exists(p):
             return 'лог не найден'
         with open(p, encoding='utf-8', errors='replace') as f:
@@ -724,16 +734,6 @@ def taskkill(names):
 
 def action_run(name):
     try:
-        if name == 'restart_bot':
-            p = subprocess.run(['wmic', 'process', 'where', "name='node.exe'", 'get', 'ProcessId,CommandLine'],
-                               capture_output=True, text=True, timeout=15)
-            killed = []
-            for line in p.stdout.splitlines():
-                if 'opencode-telegram-bot' in line and 'dist\\cli.js' in line:
-                    pid = line.strip().split()[0]
-                    subprocess.run(['taskkill', '/F', '/PID', pid], capture_output=True, timeout=10)
-                    killed.append(pid)
-            return {'message': 'бот перезапущен watchdog’ом (pid: %s)' % (','.join(killed) or 'нет')}
         if name in ('restart_zapret', 'start_dpi', 'open_zapret'):
             lnk = os.path.join(ZAPRET_DIR, 'Zapret.lnk') if ZAPRET_DIR else ''
             if not lnk or not os.path.exists(lnk):
@@ -772,7 +772,7 @@ def main():
     srv.daemon_threads = True
     SERVER[0] = srv
     threading.Thread(target=monitor_thread, daemon=True).start()
-    threading.Thread(target=heartbeat_watchdog, daemon=True).start()
+    threading.Thread(target=heartbeat_guard, daemon=True).start()
     log('NetDash started at %s' % URL)
     if '--open' in sys.argv:
         threading.Timer(0.8, lambda: webbrowser.open(URL)).start()
