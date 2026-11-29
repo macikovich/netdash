@@ -1,6 +1,8 @@
 # NetDash
 
-Репозиторий: https://github.com/macikovich/netdash
+**Скачать готовый архив:** [NetDash.zip](https://github.com/macikovich/netdash/releases/latest/download/NetDash.zip) — распакуйте куда удобно и запустите `NetDash.cmd`. Скачивать весь репозиторий не нужно. Все сборки: https://github.com/macikovich/netdash/releases
+
+Репозиторий (исходники): https://github.com/macikovich/netdash
 
 Локальный дашборд состояния сети: one-page веб-интерфейс, который показывает статус
 интернет-соединения, Zapret, Happ, Telegram и бота, Cloudflare, плюс набор сетевых
