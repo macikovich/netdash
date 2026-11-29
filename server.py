@@ -21,6 +21,8 @@ if getattr(sys, 'frozen', False):
 else:
     BASE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE, 'config.json')
+# В GUI-сборке (exe без консоли) дочерние консольные процессы не должны мигать окнами.
+CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 # Значения по умолчанию можно переопределить в config.json (см. config.example.json).
 DEFAULTS = {
@@ -113,7 +115,8 @@ def http_check(url, proxy=None, timeout=8, head=True, capture=False):
         args += ['--noproxy', '*']
     args.append(url)
     try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout + 3)
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout + 3,
+                           creationflags=CREATE_NO_WINDOW)
         parts = p.stdout.strip().split()
         code = parts[0] if parts else '000'
         latency = float(parts[1]) * 1000 if len(parts) > 1 else None
@@ -156,7 +159,8 @@ def target_check(item):
 def proc_running(name):
     try:
         p = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq ' + name, '/NH'],
-                           capture_output=True, text=True, timeout=5)
+                           capture_output=True, text=True, timeout=5,
+                           creationflags=CREATE_NO_WINDOW)
         return name.lower() in p.stdout.lower()
     except Exception:
         return False
@@ -187,7 +191,8 @@ def cloudflare_check():
             'https://www.cloudflare.com/cdn-cgi/trace']
     t0 = time.time()
     try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=11)
+        p = subprocess.run(args, capture_output=True, text=True, timeout=11,
+                           creationflags=CREATE_NO_WINDOW)
         data = dict(line.split('=', 1) for line in p.stdout.splitlines() if '=' in line)
         ms = round((time.time() - t0) * 1000, 1)
         ok = bool(data.get('ip'))
@@ -688,14 +693,16 @@ def tool_run(name, body):
         count = max(1, min(10, int(body.get('count', 4))))
         try:
             p = subprocess.run(['ping', '-n', str(count), '-w', '1200', host],
-                               capture_output=True, text=True, timeout=count * 2 + 8)
+                               capture_output=True, text=True, timeout=count * 2 + 8,
+                               creationflags=CREATE_NO_WINDOW)
             return {'output': (p.stdout or '') + (p.stderr or '')}
         except Exception as e:
             return {'output': 'ошибка: ' + str(e)[:200]}
     if name == 'trace':
         try:
             p = subprocess.run(['tracert', '-d', '-h', '20', '-w', '600', host],
-                               capture_output=True, text=True, timeout=55)
+                               capture_output=True, text=True, timeout=55,
+                               creationflags=CREATE_NO_WINDOW)
             return {'output': (p.stdout or '') + (p.stderr or '')}
         except Exception as e:
             return {'output': 'ошибка или таймаут: ' + str(e)[:200]}
@@ -731,7 +738,8 @@ def fmt_ms(ms):
 def taskkill(names):
     out = []
     for n in names:
-        p = subprocess.run(['taskkill', '/F', '/IM', n], capture_output=True, text=True, timeout=15)
+        p = subprocess.run(['taskkill', '/F', '/IM', n], capture_output=True, text=True, timeout=15,
+                           creationflags=CREATE_NO_WINDOW)
         out.append('%s: rc=%d' % (n, p.returncode))
     return '; '.join(out)
 
@@ -771,21 +779,50 @@ def action_run(name):
         return {'message': 'ошибка: ' + str(e)[:200]}
 
 
+def show_error(message):
+    log('ERROR: %s' % message)
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, str(message), 'NetDash — ошибка', 0x10)
+    except Exception:
+        pass
+
+
 def main():
-    srv = http.server.ThreadingHTTPServer((HOST, PORT), Handler)
+    # На Windows SO_REUSEADDR позволяет двум копиями слушать один порт — проверяем заранее.
+    if port_open(PORT, HOST, timeout=0.5):
+        show_error('Порт %s уже занят. Похоже, NetDash уже запущен.\n\n'
+                   'Закройте прежнюю копию через «сервер жив · stop» или '
+                   'поменяйте порт в config.json / на вкладке «Настройки».' % PORT)
+        return
+    try:
+        srv = http.server.ThreadingHTTPServer((HOST, PORT), Handler)
+    except Exception as e:
+        show_error('Не удалось запустить сервер на %s:%s.\n\n'
+                   'Возможно, порт занят другой копией NetDash. Закройте её '
+                   'или поменяйте порт в настройках / config.json.\n\n%s' % (HOST, PORT, e))
+        return
     srv.daemon_threads = True
     SERVER[0] = srv
     threading.Thread(target=monitor_thread, daemon=True).start()
     threading.Thread(target=heartbeat_guard, daemon=True).start()
     log('NetDash started at %s' % URL)
-    if '--open' in sys.argv:
-        threading.Timer(0.8, lambda: webbrowser.open(URL)).start()
+    # При двойном клике по exe аргументов нет — браузер должен открыться сам.
+    # --no-open нужен только для тихих тестов и фонового запуска.
+    if '--no-open' not in sys.argv:
+        opener = os.startfile if hasattr(os, 'startfile') else webbrowser.open
+        threading.Timer(0.8, lambda: opener(URL)).start()
     try:
         srv.serve_forever(poll_interval=0.3)
+    except Exception as e:
+        show_error('Ошибка работы сервера: %s' % e)
     finally:
         srv.server_close()
         log('NetDash stopped')
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Exception as e:
+        show_error('Неожиданная ошибка: %s' % e)
