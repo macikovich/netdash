@@ -806,7 +806,7 @@ const SETTINGS_GROUPS=[
   {k:'zapret_exe',l:'Панель Zapret (exe или имя)',p:'Zapret.exe'},
   {k:'zapret_dpi_exe',l:'DPI — основной процесс',p:'winws2.exe'},
   {k:'zapret_dpi_fallback_exe',l:'DPI — запасной процесс',p:'winws.exe'},
-  {k:'zapret_db',l:'База настроек Zapret',p:'C:\\path\\to\\user\\settings.sqlite3',w:true},
+  {k:'zapret_db',l:'База Zapret (только если лежит нестандартно)',p:'обычно пусто — берётся из папки Zapret',w:true},
   {k:'happ_exe',l:'Happ (exe или имя)',p:'Happ.exe'},
   {k:'xray_exe',l:'xray (exe или имя)',p:'xray.exe'},
   {k:'tun_exe',l:'tun2proxy (exe или имя)',p:'tun2proxy-bin.exe'},

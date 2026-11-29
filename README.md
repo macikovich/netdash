@@ -130,7 +130,7 @@ Python (`C:\Python314\python.exe`, затем `py -3`, затем `python` из 
 | `zapret_dir` | папка Zapret | `D:\Zapret` |
 | `zapret_exe` | панель Zapret — имя процесса или полный путь | `Zapret.exe` |
 | `zapret_dpi_exe`, `zapret_dpi_fallback_exe` | имена процессов DPI | `winws2.exe`, `winws.exe` |
-| `zapret_db` | база настроек Zapret (если нестандартная) | `...\user\settings.sqlite3` |
+| `zapret_db` | только если база лежит не в `<zapret_dir>\user\settings.sqlite3` | обычно пусто |
 | `happ_log` | лог Happ | `C:\ProgramData\Happ\logs\happd.log` |
 | `happ_exe`, `xray_exe`, `tun_exe` | имена процессов Happ | `Happ.exe`, `xray.exe`, `tun2proxy-bin.exe` |
 | `telegram_exe` | путь к Telegram Desktop — добавляет карточку и кнопку | `C:\...\Telegram.exe` |
