@@ -1,0 +1,11 @@
+{
+  "_note": "Скопируйте этот файл в config.json. Пустая строка отключает соответствующую проверку/действие.",
+  "host": "127.0.0.1",
+  "port": 8899,
+  "proxy": "http://127.0.0.1:10809",
+  "zapret_dir": "",
+  "bot_env": "",
+  "bot_log_dir": "",
+  "happ_log": "C:\\ProgramData\\Happ\\logs\\happd.log",
+  "watchdog_log": ""
+}

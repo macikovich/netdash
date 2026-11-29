@@ -1,0 +1,787 @@
+# -*- coding: utf-8 -*-
+"""NetDash - локальный дашборд состояния сети. Стандартная библиотека Python, без зависимостей."""
+
+import concurrent.futures
+import http.server
+import json
+import os
+import re
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from collections import deque
+from datetime import datetime
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE, 'config.json')
+
+# Значения по умолчанию можно переопределить в config.json (см. config.example.json).
+DEFAULTS = {
+    'host': '127.0.0.1',
+    'port': 8899,
+    'proxy': 'http://127.0.0.1:10809',
+    'zapret_dir': '',
+    'bot_env': '',
+    'bot_log_dir': '',
+    'happ_log': r'C:\ProgramData\Happ\logs\happd.log',
+    'watchdog_log': '',
+}
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG_PATH, encoding='utf-8') as f:
+            user = json.load(f)
+        if isinstance(user, dict):
+            cfg.update({k: v for k, v in user.items() if v is not None})
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print('[NetDash] config.json ignored: %s' % e, flush=True)
+    return cfg
+
+
+CONFIG = load_config()
+HOST = str(CONFIG.get('host') or '127.0.0.1')
+try:
+    PORT = int(CONFIG.get('port', 8899))
+except Exception:
+    PORT = 8899
+URL = 'http://%s:%d/' % (HOST, PORT)
+
+PROXY = str(CONFIG.get('proxy') or '')
+ZAPRET_DIR = str(CONFIG.get('zapret_dir') or '')
+ZAPRET_DB = os.path.join(ZAPRET_DIR, 'user', 'settings.sqlite3') if ZAPRET_DIR else ''
+BOT_ENV = str(CONFIG.get('bot_env') or '')
+BOT_LOG_DIR = str(CONFIG.get('bot_log_dir') or '')
+HAPP_LOG = str(CONFIG.get('happ_log') or '')
+WATCHDOG_LOG = str(CONFIG.get('watchdog_log') or '')
+ZAPRET_LOG_DIR = os.path.join(ZAPRET_DIR, 'user', 'logs') if ZAPRET_DIR else ''
+START_SLEEP = 3
+
+START_TIME = time.time()
+HISTORY = {}
+HISTORY_LOCK = threading.Lock()
+LATEST = {'loading': True, 'ts': time.time(), 'checks': {}}
+SHUTDOWN = threading.Event()
+LAST_HEARTBEAT = [time.time()]
+CLIENT_SEEN = [False]
+SERVER = [None]
+
+TARGETS = [
+    ('youtube', 'YouTube', 'https://www.youtube.com/', None, '2xx'),
+    ('discord', 'Discord сайт', 'https://discord.com/', None, '2xx'),
+    ('discord_media', 'Discord media', 'https://discord.media/', None, 'any'),
+    ('tg_direct', 'Telegram API (напрямую)', 'https://api.telegram.org/', None, 'expected_fail'),
+    ('tg_proxy', 'Telegram API (через прокси)', 'https://api.telegram.org/', PROXY, '2xx3xx'),
+]
+
+
+def log(msg):
+    print('[%s] %s' % (datetime.now().strftime('%H:%M:%S'), msg), flush=True)
+
+
+def http_check(url, proxy=None, timeout=8, head=True, capture=False):
+    args = ['curl.exe', '-s', '--max-time', str(timeout)]
+    if head:
+        args.append('-I')
+    args.append('-o')
+    args.append('NUL' if not capture else os.devnull)
+    args += ['-w', '%{http_code} %{time_total}']
+    if proxy:
+        args += ['--proxy', proxy]
+    else:
+        args += ['--noproxy', '*']
+    args.append(url)
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout + 3)
+        parts = p.stdout.strip().split()
+        code = parts[0] if parts else '000'
+        latency = float(parts[1]) * 1000 if len(parts) > 1 else None
+        return code, latency, p.stderr.strip()[:180]
+    except Exception as e:
+        return '000', None, str(e)[:180]
+
+
+def target_check(item):
+    key, label, url, proxy, expect = item
+    code, latency, err = http_check(url, proxy, timeout=8)
+    if expect == 'expected_fail':
+        # На другой машине Telegram может работать напрямую — это не ошибка.
+        ok = code == '000'
+        state = 'info'
+        value = 'блокирован (ожидаемо)' if ok else 'доступен напрямую (%s)' % code
+    elif expect == 'any':
+        ok = code not in ('000',)
+        state = 'ok' if code.startswith('2') else ('warn' if ok else 'error')
+        value = code
+    elif expect == '2xx3xx':
+        ok = code.startswith('2') or code.startswith('3')
+        state = 'ok' if ok else 'error'
+        value = code
+    else:
+        ok = code.startswith('2')
+        state = 'ok' if ok else 'error'
+        value = code
+    with HISTORY_LOCK:
+        h = HISTORY.setdefault(key, deque(maxlen=60))
+        h.append(round(latency, 1) if latency else None)
+        history = list(h)
+    return {
+        'key': key, 'label': label, 'ok': ok, 'state': state,
+        'value': value, 'latency_ms': round(latency, 1) if latency else None,
+        'error': err, 'history': history,
+    }
+
+
+def proc_running(name):
+    try:
+        p = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq ' + name, '/NH'],
+                           capture_output=True, text=True, timeout=5)
+        return name.lower() in p.stdout.lower()
+    except Exception:
+        return False
+
+
+def port_open(port, host='127.0.0.1', timeout=1.0):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def make_status(key, label, ok, state, value, latency=None, history_key=None, detail=''):
+    hist = []
+    if history_key:
+        with HISTORY_LOCK:
+            hist = list(HISTORY.get(history_key, []))
+    return {
+        'key': key, 'label': label, 'ok': bool(ok), 'state': state,
+        'value': str(value), 'latency_ms': latency,
+        'error': detail, 'history': hist,
+    }
+
+
+def read_bot_token():
+    try:
+        with open(BOT_ENV, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                m = re.match(r'\s*TELEGRAM_BOT_TOKEN\s*=\s*(.+?)\s*$', line)
+                if m:
+                    return m.group(1).strip().strip('"\'')
+    except Exception:
+        pass
+    return None
+
+
+def bot_check():
+    token = read_bot_token()
+    if not token:
+        return make_status('bot', 'Telegram бот', False, 'info', 'не настроен')
+    url = 'https://api.telegram.org/bot%s/getWebhookInfo' % token
+    proxy_map = {'http': PROXY, 'https': PROXY} if PROXY else {}
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxy_map))
+    t0 = time.time()
+    try:
+        with opener.open(urllib.request.Request(url, headers={'User-Agent': 'NetDash'}), timeout=8) as r:
+            data = json.loads(r.read().decode('utf-8'))
+            ms = round((time.time() - t0) * 1000, 1)
+            ok = bool(data.get('ok'))
+            with HISTORY_LOCK:
+                h = HISTORY.setdefault('bot', deque(maxlen=60))
+                h.append(ms if ok else None)
+                hist = list(h)
+            return make_status('bot', 'Telegram бот', ok, 'ok' if ok else 'error',
+                               'ok=true' if ok else 'ok=false', ms, detail='getWebhookInfo')
+    except Exception as e:
+        with HISTORY_LOCK:
+            h = HISTORY.setdefault('bot', deque(maxlen=60))
+            h.append(None)
+        return make_status('bot', 'Telegram бот', False, 'error', 'недоступен', detail=str(e)[:150])
+
+
+def cloudflare_check():
+    args = ['curl.exe', '-s', '--noproxy', '*', '--max-time', '8',
+            'https://www.cloudflare.com/cdn-cgi/trace']
+    t0 = time.time()
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=11)
+        data = dict(line.split('=', 1) for line in p.stdout.splitlines() if '=' in line)
+        ms = round((time.time() - t0) * 1000, 1)
+        ok = bool(data.get('ip'))
+        val = 'colo=%s loc=%s' % (data.get('colo', '?'), data.get('loc', '?'))
+        with HISTORY_LOCK:
+            h = HISTORY.setdefault('cloudflare', deque(maxlen=60))
+            h.append(ms if ok else None)
+            hist = list(h)
+        return make_status('cloudflare', 'Cloudflare', ok, 'ok' if ok else 'error',
+                           val, ms, detail='ip=' + data.get('ip', '?'))
+    except Exception as e:
+        return make_status('cloudflare', 'Cloudflare', False, 'error', 'недоступен', detail=str(e)[:150])
+
+
+def zapret_db():
+    if not ZAPRET_DB or not os.path.exists(ZAPRET_DB):
+        return {'configured': False}
+    try:
+        uri = 'file:' + ZAPRET_DB.replace('\\', '/') + '?mode=ro'
+        con = sqlite3.connect(uri, uri=True, timeout=3)
+        row = con.execute("select payload from settings_sections where section='program'").fetchone()
+        con.close()
+        obj = json.loads(row[0]) if row else {}
+        return obj
+    except Exception as e:
+        return {'error': str(e)[:120]}
+
+
+def system_state():
+    import winreg
+    vals = {}
+    try:
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                           r'Software\Happ\OrganizationDefaults\Preferences\AdvancedSettings')
+        for name in ('tun', 'systemProxy', 'tunProvider'):
+            try:
+                vals['happ_' + name] = winreg.QueryValueEx(k, name)[0]
+            except FileNotFoundError:
+                vals['happ_' + name] = None
+        winreg.CloseKey(k)
+    except Exception as e:
+        vals['happ_error'] = str(e)[:120]
+    try:
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                           r'Software\Microsoft\Windows\CurrentVersion\Internet Settings')
+        vals['windows_proxy_enable'] = winreg.QueryValueEx(k, 'ProxyEnable')[0]
+        vals['windows_proxy_server'] = winreg.QueryValueEx(k, 'ProxyServer')[0]
+        winreg.CloseKey(k)
+    except Exception:
+        pass
+    return vals
+
+
+def build_snapshot():
+    checks = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        targets = [t for t in TARGETS if not (t[0] == 'tg_proxy' and not PROXY)]
+        futures = [ex.submit(target_check, t) for t in targets]
+        futures.append(ex.submit(bot_check))
+        futures.append(ex.submit(cloudflare_check))
+        for f in futures:
+            try:
+                checks.append(f.result())
+            except Exception as e:
+                checks.append(make_status('error', 'Ошибка проверки', False, 'error', str(e)[:100]))
+    if not PROXY:
+        checks.append(make_status('tg_proxy', 'Telegram API (через прокси)',
+                                  False, 'info', 'прокси не настроен'))
+
+    db = zapret_db()
+    zapret_cfg = bool(ZAPRET_DIR) and bool(db.get('configured', True))
+    sysst = system_state()
+    dpi = proc_running('winws2.exe') or proc_running('winws.exe')
+    gui = proc_running('Zapret.exe')
+    mt = port_open(1353)
+    happ = proc_running('Happ.exe')
+    xray = proc_running('xray.exe')
+    tun = proc_running('tun2proxy-bin.exe')
+    p10809 = port_open(10809)
+
+    if zapret_cfg:
+        checks += [
+            make_status('zapret_dpi', 'Zapret DPI', dpi, 'ok' if dpi else 'error',
+                        'работает' if dpi else 'остановлен', history_key='zapret_dpi'),
+            make_status('zapret_gui', 'Zapret GUI', gui, 'ok' if gui else 'error',
+                        'работает' if gui else 'не запущен'),
+            make_status('mtproxy', 'MTProxy Zapret :1353', mt, 'ok' if mt else 'error',
+                        'слушает' if mt else 'не слушает'),
+            make_status('zapret_mode', 'Режим Zapret',
+                        db.get('strategy_launch_method') == 'zapret2_mode' and dpi,
+                        'ok' if db.get('strategy_launch_method') == 'zapret2_mode' and dpi else 'warn',
+                        '%s / %s' % (db.get('strategy_launch_method', '?'),
+                                     db.get('selected_source_preset_file_name_winws2', '?'))),
+        ]
+        orch_logs = 0
+        try:
+            orch_logs = len([f for f in os.listdir(ZAPRET_LOG_DIR)
+                             if f.startswith('orchestra_') and f.endswith('.log')])
+        except Exception:
+            pass
+        checks.append(make_status('orchestra', 'Оркестратор / логи', orch_logs == 0,
+                                  'ok' if orch_logs == 0 else 'warn',
+                                  'логов 0' if orch_logs == 0 else 'логов %d' % orch_logs))
+    else:
+        checks += [
+            make_status('zapret_dpi', 'Zapret DPI', False, 'info', 'не настроен', history_key='zapret_dpi'),
+            make_status('zapret_gui', 'Zapret GUI', False, 'info', 'не настроен'),
+            make_status('mtproxy', 'MTProxy Zapret :1353', False, 'info', 'не настроен'),
+            make_status('zapret_mode', 'Режим Zapret', False, 'info', 'не настроен'),
+            make_status('orchestra', 'Оркестратор / логи', False, 'info', 'не настроен'),
+        ]
+
+    if happ or xray:
+        checks += [
+            make_status('happ_proxy', 'Happ локальный прокси', xray and p10809,
+                        'ok' if (xray and p10809) else 'error',
+                        '10809 готов' if (xray and p10809) else 'не готов'),
+            make_status('happ_tun', 'Happ TUN (должен быть выкл.)', not tun,
+                        'ok' if not tun else 'warn',
+                        'выключен' if not tun else 'ВКЛЮЧЁН — конфликт'),
+        ]
+    else:
+        checks += [
+            make_status('happ_proxy', 'Happ локальный прокси', False, 'info', 'Happ не найден'),
+            make_status('happ_tun', 'Happ TUN (должен быть выкл.)', False, 'info', 'Happ не найден'),
+        ]
+
+    order = ['zapret_dpi', 'zapret_mode', 'zapret_gui', 'mtproxy', 'youtube', 'discord',
+             'discord_media', 'cloudflare', 'tg_direct', 'tg_proxy', 'bot',
+             'happ_proxy', 'happ_tun', 'orchestra']
+    bykey = {c['key']: c for c in checks}
+    ordered = [bykey[k] for k in order if k in bykey] + [c for c in checks if c['key'] not in order]
+
+    return {
+        'ts': time.time(),
+        'uptime': int(time.time() - START_TIME),
+        'checks': ordered,
+        'system': {
+            'zapret_configured': zapret_cfg,
+            'happ': happ, 'xray': xray, 'tun': tun,
+            'windows_proxy_enable': sysst.get('windows_proxy_enable'),
+            'happ_tun_setting': sysst.get('happ_tun'),
+            'happ_system_proxy_setting': sysst.get('happ_systemProxy'),
+            'dpi_autostart': db.get('dpi_autostart'),
+        },
+    }
+
+
+def monitor_thread():
+    while not SHUTDOWN.is_set():
+        try:
+            snap = build_snapshot()
+            LATEST.clear()
+            LATEST.update(snap)
+            LATEST['loading'] = False
+        except Exception as e:
+            log('snapshot error: %s' % e)
+        for _ in range(15):
+            if SHUTDOWN.is_set():
+                return
+            time.sleep(0.2)
+    while not SHUTDOWN.is_set():
+        time.sleep(0.2)
+
+
+def heartbeat_watchdog():
+    while not SHUTDOWN.is_set():
+        time.sleep(2)
+        if CLIENT_SEEN[0] and time.time() - LAST_HEARTBEAT[0] > 12:
+            log('no heartbeat for 12s - stopping server')
+            request_shutdown()
+            return
+
+
+def request_shutdown(delay=0.4):
+    if SHUTDOWN.is_set():
+        return
+
+    def do():
+        time.sleep(delay)
+        SHUTDOWN.set()
+        srv = SERVER[0]
+        if srv:
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+    threading.Thread(target=do, daemon=True).start()
+
+
+HTML = r'''<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetDash — состояние сети</title>
+<style>
+:root{--bg:#0b1017;--card:#141b26;--card2:#1a2331;--line:#263244;--text:#e6edf7;--muted:#8b9bb0;--ok:#3fd47a;--warn:#ffc857;--err:#ff5c6c;--info:#6ea8fe;--accent:#7c5cff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 "Segoe UI",system-ui,sans-serif}
+header{display:flex;align-items:center;gap:16px;padding:16px 22px;border-bottom:1px solid var(--line);background:#0e141d;position:sticky;top:0;z-index:5;flex-wrap:wrap}
+h1{font-size:19px;margin:0;letter-spacing:.3px}.logo{color:var(--accent);font-weight:800}
+.clock{color:var(--muted);font-variant-numeric:tabular-nums;margin-left:auto}
+.server-pill{padding:6px 11px;border-radius:20px;background:#13251b;border:1px solid #245237;color:var(--ok);font-size:12px;cursor:pointer}
+.server-pill:hover{border-color:var(--ok)}
+main{padding:18px 22px 60px;max-width:1500px;margin:0 auto}
+.summary{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:18px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;min-width:130px}
+.stat b{display:block;font-size:21px;font-variant-numeric:tabular-nums}.stat span{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.6px}
+.tabs{display:flex;gap:6px;margin-bottom:16px;border-bottom:1px solid var(--line)}
+.tab{padding:9px 15px;background:none;border:0;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent;font-size:14px}
+.tab.active{color:var(--text);border-color:var(--accent)}
+.panel{display:none}.panel.active{display:block}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;position:relative;overflow:hidden}
+.card:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--muted)}
+.card.ok:before{background:var(--ok)}.card.warn:before{background:var(--warn)}.card.error:before{background:var(--err)}.card.info:before{background:var(--info)}
+.card h3{margin:0 0 6px;font-size:13px;color:var(--muted);font-weight:600}
+.card .value{font-size:17px;font-weight:700;word-break:break-word}
+.card .lat{color:var(--muted);font-size:12px;margin-top:3px;font-variant-numeric:tabular-nums}
+.spark{height:26px;margin-top:8px;width:100%;display:block}
+.box{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+.box h2{margin:0 0 12px;font-size:15px}
+label{display:block;color:var(--muted);font-size:12px;margin:8px 0 4px}
+input,select,button,textarea{font:inherit}
+input,select{width:100%;background:#0d141e;border:1px solid var(--line);color:var(--text);border-radius:7px;padding:8px 10px}
+button{background:var(--accent);border:0;color:#fff;border-radius:7px;padding:8px 14px;cursor:pointer;font-weight:600}
+button:hover{filter:brightness(1.15)}button.ghost{background:#223047;color:var(--text)}button.danger{background:#3a1c22;color:#ff8e9b;border:1px solid #6e2b36}
+.row{display:flex;gap:10px;align-items:end;flex-wrap:wrap}.row>div{flex:1;min-width:180px}
+pre{background:#090e15;border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto;max-height:460px;white-space:pre-wrap;word-break:break-word;font:12px/1.5 Consolas,monospace;color:#c9d6e8}
+.hint{color:var(--muted);font-size:12px;margin-top:8px}
+.quick{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}.quick button{background:#223047;font-weight:500;padding:5px 9px;font-size:12px}
+.actions{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px}
+.action{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:13px;display:flex;flex-direction:column;gap:8px}
+.action span{font-size:12px;color:var(--muted)}
+#toast{position:fixed;right:20px;bottom:20px;background:#1d2a3b;border:1px solid var(--line);padding:11px 15px;border-radius:9px;max-width:380px;display:none;z-index:20}
+.loading{color:var(--muted);padding:30px;text-align:center}
+</style></head><body>
+<header><h1><span class="logo">NetDash</span> · контроль сети</h1>
+<div class="server-pill" id="serverPill" title="Нажмите, чтобы остановить сервер">сервер жив · stop</div>
+<div class="clock" id="clock"></div></header>
+<main>
+<div class="summary" id="summary"></div>
+<div class="tabs">
+<button class="tab active" data-tab="overview">Обзор</button>
+<button class="tab" data-tab="tools">Инструменты</button>
+<button class="tab" data-tab="logs">Логи</button>
+<button class="tab" data-tab="actions">Действия</button>
+</div>
+
+<section class="panel active" id="overview"><div class="grid" id="cards"><div class="loading">загрузка данных…</div></div></section>
+
+<section class="panel" id="tools">
+<div class="box"><h2>Ping / Traceroute / DNS / HTTP / TCP-порт</h2>
+<label>Хост или URL</label><input id="toolTarget" value="api.telegram.org" placeholder="example.com или https://...">
+<div class="quick"><button data-quick="api.telegram.org">api.telegram.org</button><button data-quick="www.youtube.com">youtube</button><button data-quick="discord.com">discord</button><button data-quick="1.1.1.1">1.1.1.1</button><button data-quick="cloudflare.com">cloudflare</button></div>
+<div class="row" style="margin-top:12px">
+<div><label>Ping (кол-во)</label><input id="pingCount" type="number" value="4" min="1" max="10"></div>
+<div><label>HTTP через</label><select id="httpProxy"><option value="">напрямую</option><option value="proxy">локальный прокси из config.json</option></select></div>
+<div><label>TCP-порт</label><input id="tcpPort" type="number" value="443" min="1" max="65535"></div>
+</div>
+<div class="quick" style="margin-top:14px"><button id="btnPing">Ping</button><button class="ghost" id="btnTrace">Traceroute</button><button class="ghost" id="btnDns">DNS</button><button class="ghost" id="btnHttp">HTTP HEAD</button><button class="ghost" id="btnPort">TCP port</button></div>
+<h2 style="margin-top:18px">Результат</h2><pre id="toolOut">—</pre></div>
+</section>
+
+<section class="panel" id="logs">
+<div class="box"><div class="row"><div><label>Лог</label><select id="logName"><option value="bot">Telegram бот</option><option value="zapret">Zapret (последний)</option><option value="happ">Happ daemon</option><option value="watchdog">Watchdog бота</option></select></div><div style="flex:0"><label>&nbsp;</label><button id="btnLog">Обновить</button></div></div>
+<pre id="logOut" style="margin-top:12px">—</pre></div></section>
+
+<section class="panel" id="actions">
+<div class="box"><h2>Быстрые действия</h2><div class="actions">
+<div class="action"><b>Перезапустить бота</b><span>watchdog поднимет его за 3–8 сек</span><button data-action="restart_bot">Перезапустить</button></div>
+<div class="action"><b>Перезапустить Zapret GUI</b><span>остановить и поднять DPI заново</span><button data-action="restart_zapret">Перезапустить</button></div>
+<div class="action"><b>Аварийно выключить DPI</b><span>убить winws / winws2</span><button class="danger" data-action="stop_dpi">Стоп DPI</button></div>
+<div class="action"><b>Включить DPI</b><span>через перезапуск Zapret GUI</span><button data-action="start_dpi">Включить</button></div>
+<div class="action"><b>Переподключить Happ</b><span>только локальный прокси, без TUN</span><button data-action="happ_reconnect">Переподключить</button></div>
+<div class="action"><b>Открыть GUI Zapret</b><span>настройки пресетов и автозапуска</span><button class="ghost" data-action="open_zapret">Открыть</button></div>
+<div class="action"><b>Открыть GUI Happ</b><span>проверить сервер и транспорт</span><button class="ghost" data-action="open_happ">Открыть</button></div>
+</div><p class="hint">Действия локальные и обратимые. Доступны только при настроенных путях в config.json.</p></div>
+</section>
+</main>
+<div id="toast"></div>
+<script>
+const $ = s => document.querySelector(s);
+const fmt = n => n===null||n===undefined ? '—' : (n>=1000 ? (n/1000).toFixed(2)+' s' : Math.round(n)+' ms');
+function toast(t){const e=$('#toast');e.textContent=t;e.style.display='block';clearTimeout(e._t);e._t=setTimeout(()=>e.style.display='none',4000)}
+function spark(arr){
+  const pts=(arr||[]).filter(x=>x!==null&&x!==undefined);
+  if(pts.length<2) return '<svg class="spark"></svg>';
+  const mx=Math.max(...pts,1), mn=Math.min(...pts,0), rng=mx-mn||1;
+  const d=pts.map((v,i)=>`${(i/(pts.length-1)*100).toFixed(1)},${(24-(v-mn)/rng*20).toFixed(1)}`).join(' ');
+  return `<svg class="spark" viewBox="0 0 100 26" preserveAspectRatio="none"><polyline points="${d}" fill="none" stroke="#6ea8fe" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>`;
+}
+function render(s){
+  if(s.loading) return;
+  const ok=s.checks.filter(c=>c.state==='ok').length;
+  const err=s.checks.filter(c=>c.state==='error').length;
+  const warn=s.checks.filter(c=>c.state==='warn').length;
+  $('#summary').innerHTML=`
+   <div class="stat"><b>${ok}/${s.checks.length}</b><span>в норме</span></div>
+   <div class="stat"><b style="color:var(--err)">${err}</b><span>проблемы</span></div>
+   <div class="stat"><b style="color:var(--warn)">${warn}</b><span>внимание</span></div>
+   <div class="stat"><b>${Math.floor(s.uptime/60)}м ${s.uptime%60}с</b><span>аптайм панели</span></div>
+   <div class="stat"><b>${new Date(s.ts*1000).toLocaleTimeString('ru-RU')}</b><span>обновлено</span></div>`;
+  $('#cards').innerHTML=s.checks.map(c=>`<div class="card ${c.state}">
+    <h3>${c.label}</h3><div class="value">${c.value}</div>
+    <div class="lat">${c.latency_ms!==null&&c.latency_ms!==undefined?fmt(c.latency_ms):(c.error?String(c.error).slice(0,60):'')}</div>
+    ${spark(c.history)}</div>`).join('');
+}
+function heartbeat(){fetch('/api/heartbeat',{method:'POST'}).catch(()=>{});}
+setInterval(heartbeat,2000);heartbeat();
+setInterval(()=>$('#clock').textContent=new Date().toLocaleString('ru-RU'),1000);
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
+  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
+  document.querySelectorAll('.panel').forEach(x=>x.classList.remove('active'));
+  t.classList.add('active');$('#'+t.dataset.tab).classList.add('active');});
+document.querySelectorAll('[data-quick]').forEach(b=>b.onclick=()=>$('#toolTarget').value=b.dataset.quick);
+$('#serverPill').onclick=async()=>{if(!confirm('Остановить сервер NetDash? Вкладка станет нерабочей.'))return;await fetch('/api/shutdown',{method:'POST'});toast('Сервер останавливается…')};
+async function tool(name,body){
+  $('#toolOut').textContent='выполняется…';
+  try{const r=await fetch('/api/tool/'+name,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});const j=await r.json();$('#toolOut').textContent=j.output||JSON.stringify(j,null,2);}
+  catch(e){$('#toolOut').textContent='Ошибка: '+e}
+}
+const tgt=()=>$('#toolTarget').value.trim();
+$('#btnPing').onclick=()=>tool('ping',{host:tgt(),count:+$('#pingCount').value||4});
+$('#btnTrace').onclick=()=>tool('trace',{host:tgt()});
+$('#btnDns').onclick=()=>tool('dns',{host:tgt()});
+$('#btnHttp').onclick=()=>tool('http',{url:tgt(),proxy:$('#httpProxy').value==='proxy'});
+$('#btnPort').onclick=()=>tool('port',{host:tgt(),port:+$('#tcpPort').value||443});
+async function loadLog(){
+  $('#logOut').textContent='загрузка…';
+  const r=await fetch('/api/logs?name='+encodeURIComponent($('#logName').value));
+  const j=await r.json();$('#logOut').textContent=j.output||j.error||'пусто';
+}
+$('#btnLog').onclick=loadLog;
+document.querySelectorAll('[data-action]').forEach(b=>b.onclick=async()=>{
+  const a=b.dataset.action;
+  if(!confirm('Выполнить: '+b.parentElement.querySelector('b').textContent+'?'))return;
+  b.disabled=true;const old=b.textContent;b.textContent='…';
+  try{const r=await fetch('/api/action/'+a,{method:'POST'});const j=await r.json();toast(j.message||'готово');}
+  catch(e){toast('Ошибка: '+e)}finally{b.disabled=false;b.textContent=old;}}
+);
+const es=new EventSource('/api/stream');
+es.onmessage=e=>{try{render(JSON.parse(e.data))}catch(_){}};
+es.onerror=()=>{$('#summary').innerHTML='<div class="stat"><b>нет связи</b><span>с сервером</span></div>'};
+</script></body></html>'''
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_json(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_text(self, text, content_type='text/html; charset=utf-8', code=200):
+        data = text.encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def body_json(self):
+        try:
+            n = int(self.headers.get('Content-Length', '0'))
+            return json.loads(self.rfile.read(n).decode('utf-8')) if n else {}
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        path = self.path.split('?', 1)[0]
+        if path == '/':
+            self.send_text(HTML)
+        elif path == '/api/snapshot':
+            self.send_json(LATEST)
+        elif path == '/api/stream':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Connection', 'keep-alive')
+            self.end_headers()
+            CLIENT_SEEN[0] = True
+            LAST_HEARTBEAT[0] = time.time()
+            try:
+                last = None
+                while not SHUTDOWN.is_set():
+                    payload = json.dumps(LATEST, ensure_ascii=False)
+                    if payload != last:
+                        self.wfile.write(('data: ' + payload + '\n\n').encode('utf-8'))
+                        self.wfile.flush()
+                        last = payload
+                    time.sleep(1)
+            except Exception:
+                pass
+        elif path == '/api/logs':
+            self.send_json({'output': read_log(self.path.split('name=', 1)[-1] if 'name=' in self.path else 'bot')})
+        elif path == '/api/health':
+            self.send_json({'ok': True, 'uptime': int(time.time() - START_TIME)})
+        else:
+            self.send_json({'error': 'not found'}, 404)
+
+    def do_POST(self):
+        path = self.path.split('?', 1)[0]
+        if path == '/api/heartbeat':
+            CLIENT_SEEN[0] = True
+            LAST_HEARTBEAT[0] = time.time()
+            self.send_json({'ok': True})
+        elif path == '/api/shutdown':
+            self.send_json({'ok': True, 'message': 'stopping'})
+            request_shutdown()
+        elif path.startswith('/api/tool/'):
+            name = path.rsplit('/', 1)[-1]
+            self.send_json(tool_run(name, self.body_json()))
+        elif path.startswith('/api/action/'):
+            name = path.rsplit('/', 1)[-1]
+            self.send_json(action_run(name))
+        else:
+            self.send_json({'error': 'not found'}, 404)
+
+
+def read_log(name):
+    if name == 'bot' and not BOT_LOG_DIR:
+        return 'путь к логам бота не настроен в config.json'
+    if name == 'zapret' and not ZAPRET_LOG_DIR:
+        return 'путь к логам Zapret не настроен в config.json'
+    if name == 'happ' and not HAPP_LOG:
+        return 'путь к логу Happ не настроен в config.json'
+    if name == 'watchdog' and not WATCHDOG_LOG:
+        return 'путь к логу watchdog не настроен в config.json'
+    paths = {
+        'bot': lambda: max([os.path.join(BOT_LOG_DIR, f) for f in os.listdir(BOT_LOG_DIR) if f.endswith('.log')],
+                           key=os.path.getmtime, default=None),
+        'zapret': lambda: max([os.path.join(ZAPRET_LOG_DIR, f) for f in os.listdir(ZAPRET_LOG_DIR)
+                               if (f.startswith('final_scheme') or f.startswith('zapret_tg_test')) and f.endswith('.log')],
+                              key=os.path.getmtime, default=None),
+        'happ': lambda: HAPP_LOG,
+        'watchdog': lambda: WATCHDOG_LOG,
+    }
+    try:
+        p = paths.get(name, paths['bot'])()
+        if not p or not os.path.exists(p):
+            return 'лог не найден'
+        with open(p, encoding='utf-8', errors='replace') as f:
+            lines = f.readlines()
+        return ''.join(lines[-120:])
+    except Exception as e:
+        return 'ошибка чтения: ' + str(e)[:200]
+
+
+def tool_run(name, body):
+    host = str(body.get('host') or body.get('url') or '').strip()
+    if not host:
+        return {'output': 'пустой запрос'}
+    if name == 'ping':
+        count = max(1, min(10, int(body.get('count', 4))))
+        try:
+            p = subprocess.run(['ping', '-n', str(count), '-w', '1200', host],
+                               capture_output=True, text=True, timeout=count * 2 + 8)
+            return {'output': (p.stdout or '') + (p.stderr or '')}
+        except Exception as e:
+            return {'output': 'ошибка: ' + str(e)[:200]}
+    if name == 'trace':
+        try:
+            p = subprocess.run(['tracert', '-d', '-h', '20', '-w', '600', host],
+                               capture_output=True, text=True, timeout=55)
+            return {'output': (p.stdout or '') + (p.stderr or '')}
+        except Exception as e:
+            return {'output': 'ошибка или таймаут: ' + str(e)[:200]}
+    if name == 'dns':
+        try:
+            infos = socket.getaddrinfo(host, None)
+            ips = sorted(set(i[4][0] for i in infos))
+            return {'output': '\n'.join(ips)}
+        except Exception as e:
+            return {'output': 'ошибка DNS: ' + str(e)[:200]}
+    if name == 'http':
+        url = host if host.startswith('http') else 'https://' + host
+        proxy = PROXY if body.get('proxy') else None
+        code, ms, err = http_check(url, proxy, timeout=12, head=True)
+        return {'output': 'URL: %s\nКод: %s\nВремя: %s\nОшибка: %s' % (
+            url, code, fmt_ms(ms), err or '—')}
+    if name == 'port':
+        try:
+            port = int(body.get('port', 443))
+        except Exception:
+            port = 443
+        t0 = time.time()
+        ok = port_open(port, host, timeout=3)
+        return {'output': '%s:%s — %s (%.0f ms)' % (host, port, 'открыт' if ok else 'закрыт/таймаут',
+                                                    (time.time() - t0) * 1000)}
+    return {'output': 'неизвестный инструмент'}
+
+
+def fmt_ms(ms):
+    return '—' if ms is None else ('%.1f ms' % ms)
+
+
+def taskkill(names):
+    out = []
+    for n in names:
+        p = subprocess.run(['taskkill', '/F', '/IM', n], capture_output=True, text=True, timeout=15)
+        out.append('%s: rc=%d' % (n, p.returncode))
+    return '; '.join(out)
+
+
+def action_run(name):
+    try:
+        if name == 'restart_bot':
+            p = subprocess.run(['wmic', 'process', 'where', "name='node.exe'", 'get', 'ProcessId,CommandLine'],
+                               capture_output=True, text=True, timeout=15)
+            killed = []
+            for line in p.stdout.splitlines():
+                if 'opencode-telegram-bot' in line and 'dist\\cli.js' in line:
+                    pid = line.strip().split()[0]
+                    subprocess.run(['taskkill', '/F', '/PID', pid], capture_output=True, timeout=10)
+                    killed.append(pid)
+            return {'message': 'бот перезапущен watchdog’ом (pid: %s)' % (','.join(killed) or 'нет')}
+        if name in ('restart_zapret', 'start_dpi', 'open_zapret'):
+            lnk = os.path.join(ZAPRET_DIR, 'Zapret.lnk') if ZAPRET_DIR else ''
+            if not lnk or not os.path.exists(lnk):
+                return {'message': 'Zapret не настроен в config.json'}
+            if name == 'open_zapret':
+                os.startfile(lnk)
+                return {'message': 'GUI Zapret открыт'}
+            taskkill(['winws2.exe', 'winws.exe', 'Zapret.exe'])
+            time.sleep(2)
+            os.startfile(lnk)
+            time.sleep(12)
+            dpi = proc_running('winws2.exe') or proc_running('winws.exe')
+            return {'message': 'Zapret GUI перезапущен, DPI %s' % ('работает' if dpi else 'НЕ запустился')}
+        if name == 'stop_dpi':
+            return {'message': taskkill(['winws2.exe', 'winws.exe'])}
+        if name == 'happ_reconnect':
+            if not (proc_running('Happ.exe') or proc_running('xray.exe')):
+                return {'message': 'Happ не найден на этом ПК'}
+            os.startfile('happ://disconnect')
+            time.sleep(5)
+            os.startfile('happ://connect')
+            time.sleep(10)
+            return {'message': 'Happ переподключён: прокси %s, tun2proxy %s' % (
+                'готов' if port_open(10809) else 'не готов',
+                'ЕСТЬ' if proc_running('tun2proxy-bin.exe') else 'нет')}
+        if name == 'open_happ':
+            os.startfile('happ://open')
+            return {'message': 'GUI Happ открыт'}
+        return {'message': 'неизвестное действие'}
+    except Exception as e:
+        return {'message': 'ошибка: ' + str(e)[:200]}
+
+
+def main():
+    srv = http.server.ThreadingHTTPServer((HOST, PORT), Handler)
+    srv.daemon_threads = True
+    SERVER[0] = srv
+    threading.Thread(target=monitor_thread, daemon=True).start()
+    threading.Thread(target=heartbeat_watchdog, daemon=True).start()
+    log('NetDash started at %s' % URL)
+    if '--open' in sys.argv:
+        threading.Timer(0.8, lambda: webbrowser.open(URL)).start()
+    try:
+        srv.serve_forever(poll_interval=0.3)
+    finally:
+        srv.server_close()
+        log('NetDash stopped')
+
+
+if __name__ == '__main__':
+    main()
