@@ -1,6 +1,6 @@
 # NetDash
 
-**Скачать готовый архив:** [NetDash.zip](https://github.com/macikovich/netdash/releases/latest/download/NetDash.zip) — распакуйте куда удобно и запустите `NetDash.cmd`. Скачивать весь репозиторий не нужно. Все сборки: https://github.com/macikovich/netdash/releases
+**Скачать готовый архив:** [NetDash.zip](https://github.com/macikovich/netdash/releases/latest/download/NetDash.zip) — распакуйте куда удобно и запустите `NetDash.exe`. Python не нужен. Отдельно исполняемый файл: [NetDash.exe](https://github.com/macikovich/netdash/releases/latest/download/NetDash.exe). Скачивать весь репозиторий не нужно. Все сборки: https://github.com/macikovich/netdash/releases
 
 Репозиторий (исходники): https://github.com/macikovich/netdash
 
@@ -44,22 +44,23 @@ Discord, Telegram и Cloudflare. Если у вас стоит Zapret или Hap
 ## Требования
 
 - Windows 10/11
-- Python **3.10+**: https://www.python.org/downloads/
+- `NetDash.exe` — Python **не нужен**
+- Если запускаете `NetDash.cmd` или `server.py` из исходников — Python **3.10+**: https://www.python.org/downloads/
 - `curl.exe` — уже встроен в Windows 10/11
 - Zapret и Happ — необязательно, только если хотите видеть их статусы
 
-Сторонних пакетов нет, `pip install` ничего не нужно.
+Сторонних пакетов пользователю ставить не нужно.
 
 ---
 
 ## Запуск
 
 1. Распакуйте архив в любую папку.
-2. Дважды кликните `NetDash.cmd`.
+2. Дважды кликните `NetDash.exe`.
 3. Откроется `http://127.0.0.1:8899/`.
 
-Лаунчер сам найдёт Python: сначала `C:\Python314\python.exe`, потом `py -3`,
-потом `python` из PATH. Если Python не найден — покажет понятную подсказку.
+Если хотите запускать из исходников, используйте `NetDash.cmd`: лаунчер сам найдёт
+Python (`C:\Python314\python.exe`, затем `py -3`, затем `python` из PATH).
 
 Настраивать что-то перед запуском **не обязательно**: базовые проверки
 заработают сразу, а всё остальное можно заполнить на вкладке «Настройки».
@@ -78,7 +79,7 @@ Discord, Telegram и Cloudflare. Если у вас стоит Zapret или Hap
 ## Настройки
 
 Самый простой способ — вкладка **«Настройки»** в дашборде. Нажмите «Сохранить»,
-потом перезапустите `NetDash.cmd`, чтобы изменения применились.
+потом перезапустите NetDash (exe или cmd), чтобы изменения применились.
 
 Можно также вручную создать `config.json` рядом с `server.py`:
 
@@ -126,11 +127,11 @@ MIT: можно использовать, изменять и распростр
 
 | Проблема | Что делать |
 | --- | --- |
-| «Python not found» | Установите Python 3.10+, при установке отметьте **Add Python to PATH** |
+| «Python not found» | Это только для `NetDash.cmd`; проще запустить `NetDash.exe` или установить Python 3.10+ с **Add Python to PATH** |
 | Порт занят | Поменяйте `port` на вкладке «Настройки» |
 | Карточки пишут «не настроено» | Заполните нужные поля на вкладке «Настройки» |
 | `curl: not found` | Обновите Windows или положите `curl.exe` рядом с `server.py` |
-| Дашборд отвалился | Это автостоп — откройте страницу заново через `NetDash.cmd` |
+| Дашборд отвалился | Это автостоп — откройте страницу заново через `NetDash.exe` (или `NetDash.cmd`) |
 
 ---
 
@@ -138,7 +139,8 @@ MIT: можно использовать, изменять и распростр
 
 ```
 NetDash/
-├── NetDash.cmd           # запуск, двойной клик
+├── NetDash.exe           # основной запуск, Python не нужен
+├── NetDash.cmd           # запасной запуск из исходников, нужен Python
 ├── server.py             # сервер и весь интерфейс
 ├── config.example.json   # пример настроек
 ├── README.md             # эта инструкция

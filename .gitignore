@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 config.json
 *.log
+NetDash.exe
+dist/
+build/
+*.spec

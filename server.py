@@ -15,7 +15,11 @@ import webbrowser
 from collections import deque
 from datetime import datetime
 
-BASE = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, 'frozen', False):
+    # В exe конфиг лежит рядом с исполняемым файлом, а не во временной папке PyInstaller.
+    BASE = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE, 'config.json')
 
 # Значения по умолчанию можно переопределить в config.json (см. config.example.json).
@@ -54,7 +58,7 @@ def save_config(body):
     try:
         with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
-        return {'ok': True, 'message': 'Сохранено. Перезапустите NetDash.cmd, чтобы применить.'}
+        return {'ok': True, 'message': 'Сохранено. Перезапустите NetDash, чтобы применить.'}
     except Exception as e:
         return {'ok': False, 'message': 'Не удалось сохранить: ' + str(e)[:160]}
 
@@ -460,7 +464,7 @@ pre{background:#090e15;border:1px solid var(--line);border-radius:8px;padding:12
 
 <section class="panel" id="settings">
 <div class="box"><h2>Настройки</h2>
-<p class="hint">Всё можно менять здесь, без редактирования файлов. После сохранения перезапустите `NetDash.cmd`, чтобы изменения применились.</p>
+<p class="hint">Всё можно менять здесь, без редактирования файлов. После сохранения перезапустите NetDash — exe или cmd, что вы используете.</p>
 <label>Адрес (обычно не меняем)</label><input id="cfgHost" value="127.0.0.1">
 <label>Порт</label><input id="cfgPort" type="number" min="1" max="65535" value="8899">
 <label>Локальный HTTP-прокси</label><input id="cfgProxy" placeholder="http://127.0.0.1:10809">
