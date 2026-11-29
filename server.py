@@ -88,6 +88,9 @@ SHUTDOWN = threading.Event()
 LAST_HEARTBEAT = [time.time()]
 CLIENT_SEEN = [False]
 SERVER = [None]
+GUI_MODE = [False]
+NATIVE_WINDOW = [None]
+WINDOW_CLOSING = [False]
 
 TARGETS = [
     ('youtube', 'YouTube', 'https://www.youtube.com/', None, '2xx'),
@@ -292,7 +295,7 @@ def build_snapshot():
                              if f.startswith('orchestra_') and f.endswith('.log')])
         except Exception:
             pass
-        checks.append(make_status('orchestra', 'Лишние логи', orch_logs == 0,
+        checks.append(make_status('orchestra', 'Дополнительные сервисы', orch_logs == 0,
                                   'ok' if orch_logs == 0 else 'warn',
                                   'логов 0' if orch_logs == 0 else 'логов %d' % orch_logs))
     else:
@@ -301,7 +304,7 @@ def build_snapshot():
             make_status('zapret_gui', 'Панель Zapret', False, 'info', 'не настроен'),
             make_status('mtproxy', 'Локальный MTProxy :1353', False, 'info', 'не настроен'),
             make_status('zapret_mode', 'Режим обхода', False, 'info', 'не настроен'),
-            make_status('orchestra', 'Лишние логи', False, 'info', 'не настроен'),
+            make_status('orchestra', 'Дополнительные сервисы', False, 'info', 'не настроен'),
         ]
 
     if happ or xray:
@@ -360,6 +363,9 @@ def monitor_thread():
 def heartbeat_guard():
     while not SHUTDOWN.is_set():
         time.sleep(2)
+        # В нативном окне вкладка не «закрывается», поэтому автостоп не нужен.
+        if GUI_MODE[0]:
+            continue
         if CLIENT_SEEN[0] and time.time() - LAST_HEARTBEAT[0] > 12:
             log('no heartbeat for 12s - stopping server')
             request_shutdown()
@@ -373,6 +379,11 @@ def request_shutdown(delay=0.4):
     def do():
         time.sleep(delay)
         SHUTDOWN.set()
+        if not WINDOW_CLOSING[0] and NATIVE_WINDOW[0] is not None:
+            try:
+                NATIVE_WINDOW[0].destroy()
+            except Exception:
+                pass
         srv = SERVER[0]
         if srv:
             threading.Thread(target=srv.shutdown, daemon=True).start()
@@ -399,7 +410,10 @@ main{padding:18px 22px 60px;max-width:1500px;margin:0 auto}
 .tab{padding:9px 15px;background:none;border:0;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent;font-size:14px}
 .tab.active{color:var(--text);border-color:var(--accent)}
 .panel{display:none}.panel.active{display:block}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
+.columns{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-items:start}
+.column{background:rgba(255,255,255,.025);border:1px solid var(--line);border-radius:14px;padding:12px}
+.column>h2{margin:0 0 10px;font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px}
+.grid{display:grid;grid-template-columns:1fr;gap:8px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;position:relative;overflow:hidden}
 .card:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--muted)}
 .card.ok:before{background:var(--ok)}.card.warn:before{background:var(--warn)}.card.error:before{background:var(--err)}.card.info:before{background:var(--info)}
@@ -423,9 +437,11 @@ pre{background:#090e15;border:1px solid var(--line);border-radius:8px;padding:12
 .action span{font-size:12px;color:var(--muted)}
 #toast{position:fixed;right:20px;bottom:20px;background:#1d2a3b;border:1px solid var(--line);padding:11px 15px;border-radius:9px;max-width:380px;display:none;z-index:20}
 .loading{color:var(--muted);padding:30px;text-align:center}
+@media(max-width:1100px){.columns{grid-template-columns:1fr 1fr}}
+@media(max-width:760px){.columns{grid-template-columns:1fr}}
 </style></head><body>
 <header><h1><span class="logo">NetDash</span> · контроль сети</h1>
-<div class="server-pill" id="serverPill" title="Нажмите, чтобы остановить сервер">сервер жив · stop</div>
+<div class="server-pill" id="serverPill" title="Остановить NetDash и закрыть окно">сервер жив · stop</div>
 <div class="clock" id="clock"></div></header>
 <main>
 <div class="summary" id="summary"></div>
@@ -437,7 +453,13 @@ pre{background:#090e15;border:1px solid var(--line);border-radius:8px;padding:12
 <button class="tab" data-tab="settings">Настройки</button>
 </div>
 
-<section class="panel active" id="overview"><div class="grid" id="cards"><div class="loading">загрузка данных…</div></div></section>
+<section class="panel active" id="overview">
+<div class="columns" id="columns">
+  <div class="column"><h2>Пинг</h2><div class="grid" data-group="ping"><div class="loading">загрузка…</div></div></div>
+  <div class="column"><h2>Режимы</h2><div class="grid" data-group="mode"><div class="loading">загрузка…</div></div></div>
+  <div class="column"><h2>Прочее</h2><div class="grid" data-group="other"><div class="loading">загрузка…</div></div></div>
+</div>
+</section>
 
 <section class="panel" id="tools">
 <div class="box"><h2>Ping / Traceroute / DNS / HTTP / TCP-порт</h2>
@@ -499,6 +521,16 @@ function spark(arr){
   const d=pts.map((v,i)=>`${(i/(pts.length-1)*100).toFixed(1)},${(24-(v-mn)/rng*20).toFixed(1)}`).join(' ');
   return `<svg class="spark" viewBox="0 0 100 26" preserveAspectRatio="none"><polyline points="${d}" fill="none" stroke="#6ea8fe" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>`;
 }
+const GROUPS={
+  ping:['youtube','discord','discord_media','cloudflare','tg_direct','tg_proxy'],
+  mode:['zapret_dpi','zapret_mode','mtproxy','happ_proxy','happ_tun'],
+  other:['zapret_gui','orchestra']
+};
+const GROUP_KEYS=new Set(Object.values(GROUPS).flat());
+const cardHtml=c=>`<div class="card ${c.state}">
+    <h3>${c.label}</h3><div class="value">${c.value}</div>
+    <div class="lat">${c.latency_ms!==null&&c.latency_ms!==undefined?fmt(c.latency_ms):(c.error?String(c.error).slice(0,60):'')}</div>
+    ${spark(c.history)}</div>`;
 function render(s){
   if(s.loading) return;
   const ok=s.checks.filter(c=>c.state==='ok').length;
@@ -510,10 +542,15 @@ function render(s){
    <div class="stat"><b style="color:var(--warn)">${warn}</b><span>внимание</span></div>
    <div class="stat"><b>${Math.floor(s.uptime/60)}м ${s.uptime%60}с</b><span>аптайм панели</span></div>
    <div class="stat"><b>${new Date(s.ts*1000).toLocaleTimeString('ru-RU')}</b><span>обновлено</span></div>`;
-  $('#cards').innerHTML=s.checks.map(c=>`<div class="card ${c.state}">
-    <h3>${c.label}</h3><div class="value">${c.value}</div>
-    <div class="lat">${c.latency_ms!==null&&c.latency_ms!==undefined?fmt(c.latency_ms):(c.error?String(c.error).slice(0,60):'')}</div>
-    ${spark(c.history)}</div>`).join('');
+  const byKey=new Map(s.checks.map(c=>[c.key,c]));
+  for(const [group,keys] of Object.entries(GROUPS)){
+    const cards=keys.map(k=>byKey.get(k)).filter(Boolean);
+    if(group==='other'){
+      cards.push(...s.checks.filter(c=>!GROUP_KEYS.has(c.key)));
+    }
+    document.querySelector(`[data-group="${group}"]`).innerHTML=
+      cards.length?cards.map(cardHtml).join(''):'<div class="hint">нет данных</div>';
+  }
 }
 function heartbeat(){fetch('/api/heartbeat',{method:'POST'}).catch(()=>{});}
 setInterval(heartbeat,2000);heartbeat();
@@ -523,7 +560,7 @@ document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
   document.querySelectorAll('.panel').forEach(x=>x.classList.remove('active'));
   t.classList.add('active');$('#'+t.dataset.tab).classList.add('active');});
 document.querySelectorAll('[data-quick]').forEach(b=>b.onclick=()=>$('#toolTarget').value=b.dataset.quick);
-$('#serverPill').onclick=async()=>{if(!confirm('Остановить сервер NetDash? Вкладка станет нерабочей.'))return;await fetch('/api/shutdown',{method:'POST'});toast('Сервер останавливается…')};
+$('#serverPill').onclick=async()=>{if(!confirm('Остановить NetDash? Окно или вкладка закроется.'))return;await fetch('/api/shutdown',{method:'POST'});toast('NetDash останавливается…')};
 async function tool(name,body){
   $('#toolOut').textContent='выполняется…';
   try{const r=await fetch('/api/tool/'+name,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});const j=await r.json();$('#toolOut').textContent=j.output||JSON.stringify(j,null,2);}
@@ -788,6 +825,52 @@ def show_error(message):
         pass
 
 
+def webview2_ready():
+    """Без WebView2 pywebview упадёт на старый IE — лучше сразу открыть браузер."""
+    try:
+        from webview.platforms.winforms import _is_chromium
+        return bool(_is_chromium())
+    except Exception:
+        return False
+
+
+def open_browser():
+    opener = os.startfile if hasattr(os, 'startfile') else webbrowser.open
+    threading.Timer(0.8, lambda: opener(URL)).start()
+
+
+def start_native_window():
+    if not webview2_ready():
+        log('WebView2 not found - falling back to browser')
+        return False
+    try:
+        import webview
+        window = webview.create_window(
+            'NetDash — состояние сети', URL,
+            width=1280, height=860, min_size=(900, 600),
+            background_color='#0b1017', resizable=True,
+        )
+        if window is None:
+            return False
+
+        def on_closing():
+            WINDOW_CLOSING[0] = True
+            log('native window closed - stopping server')
+            request_shutdown(delay=0)
+
+        window.events.closing += on_closing
+        NATIVE_WINDOW[0] = window
+        GUI_MODE[0] = True
+        CLIENT_SEEN[0] = True
+        webview.start(debug=False)
+        return True
+    except Exception as e:
+        log('native window error: %s' % e)
+        GUI_MODE[0] = False
+        NATIVE_WINDOW[0] = None
+        return False
+
+
 def main():
     # На Windows SO_REUSEADDR позволяет двум копиями слушать один порт — проверяем заранее.
     if port_open(PORT, HOST, timeout=0.5):
@@ -806,19 +889,26 @@ def main():
     SERVER[0] = srv
     threading.Thread(target=monitor_thread, daemon=True).start()
     threading.Thread(target=heartbeat_guard, daemon=True).start()
+    def serve():
+        try:
+            srv.serve_forever(poll_interval=0.3)
+        except OSError:
+            # Сервер уже закрыт после shutdown — это нормально.
+            pass
+
+    threading.Thread(target=serve, daemon=True).start()
     log('NetDash started at %s' % URL)
-    # При двойном клике по exe аргументов нет — браузер должен открыться сам.
-    # --no-open нужен только для тихих тестов и фонового запуска.
-    if '--no-open' not in sys.argv:
-        opener = os.startfile if hasattr(os, 'startfile') else webbrowser.open
-        threading.Timer(0.8, lambda: opener(URL)).start()
-    try:
-        srv.serve_forever(poll_interval=0.3)
-    except Exception as e:
-        show_error('Ошибка работы сервера: %s' % e)
-    finally:
-        srv.server_close()
-        log('NetDash stopped')
+
+    native = False
+    if '--browser' not in sys.argv and '--no-open' not in sys.argv:
+        native = start_native_window()
+    if not native:
+        if '--no-open' not in sys.argv:
+            open_browser()
+        SHUTDOWN.wait()
+
+    srv.server_close()
+    log('NetDash stopped')
 
 
 if __name__ == '__main__':
