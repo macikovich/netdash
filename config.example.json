@@ -1,18 +1,15 @@
 {
-  "_note": "Скопируйте в config.json рядом с NetDash.exe. Пустые пути = проверка не включается. Всё же можно поменять на вкладке «Настройки».",
+  "_note": "Скопируйте в config.json рядом с NetDash.exe. Пустые пути = проверка не включается. Всё можно поменять на вкладке «Настройки».",
   "host": "127.0.0.1",
   "port": 8899,
   "launch_mode": "native",
   "refresh_sec": 3,
   "check_timeout_sec": 8,
   "history_points": 60,
-  "window_width": 1280,
-  "window_height": 860,
   "proxy": "http://127.0.0.1:10809",
   "proxy_port": 10809,
+  "mtproxy_port": 1353,
   "telegram_url": "https://api.telegram.org/",
-  "telegram_exe": "",
-  "browser_exe": "",
   "youtube_url": "https://www.youtube.com/",
   "discord_url": "https://discord.com/",
   "discord_media_url": "https://discord.media/",
@@ -26,5 +23,28 @@
   "happ_exe": "Happ.exe",
   "xray_exe": "xray.exe",
   "tun_exe": "tun2proxy-bin.exe",
-  "mtproxy_port": 1353
+  "show_youtube": true,
+  "show_discord": true,
+  "show_discord_media": true,
+  "show_cloudflare": true,
+  "show_tg_direct": true,
+  "show_tg_proxy": true,
+  "show_zapret_dpi": true,
+  "show_zapret_mode": true,
+  "show_zapret_gui": true,
+  "show_mtproxy": true,
+  "show_orchestra": true,
+  "show_happ_proxy": true,
+  "show_happ_tun": true,
+  "show_local_ip": true,
+  "show_gateway": true,
+  "show_win_proxy": true,
+  "custom_services": [
+    {
+      "id": "c1",
+      "name": "Мой сервис",
+      "url": "https://example.com/",
+      "show": true
+    }
+  ]
 }
